@@ -6,13 +6,16 @@ import org.json.JSONObject
 import java.io.IOException
 import java.net.URI
 
-class NoCompatibleStreamException(message: String): IOException(message)
-class ProtectedWebPlaybackException: IOException("未获取到本集的播放地址")
+class NoCompatibleStreamException @JvmOverloads constructor(
+    message: String, val unsupportedCodecOnly: Boolean = false
+): IOException(message)
+class ProtectedWebPlaybackException: IOException("此集正片请在红果 App 观看")
 
 /** Parse declared stream records only; never search recommendations for video URLs. */
 object PlaybackStreams {
     private val unsupported=setOf("bytevc2","bvc2","h266","vvc")
-    private val addressFields=listOf("main_url","backup_url","backup_url_1","backup_url_2","backup_urls","url_list")
+    private val addressFields=listOf("main_url","play_url","backup_url","backup_url_1","backup_url_2","backup_urls","url_list")
+    private val resolutionKey=Regex("(?i)(?:video_)?([1-9][0-9]{2,3})p?")
     private data class Choice(val stream: StreamInfo,val quality: Int,val avc: Boolean)
     private fun objectOf(value: Any?): JSONObject? = when(value) {
         is JSONObject -> value
@@ -35,10 +38,11 @@ object PlaybackStreams {
     }
     private fun addresses(row: JSONObject): List<String> {
         val result=mutableListOf<String>()
-        fun collect(value: Any?) {
+        fun collect(value: Any?,depth: Int=0) {
+            if(depth>3 || result.size>=16)return
             when(value) {
-                is String -> if(value.isNotBlank())result+=value
-                is JSONArray -> for(i in 0 until value.length())collect(value.opt(i))
+                is String -> if(value.isNotBlank() && value.length<=32768)result+=value
+                is JSONArray -> for(i in 0 until minOf(16,value.length()))collect(value.opt(i),depth+1)
             }
         }
         addressFields.forEach { collect(row.opt(it)) }
@@ -50,14 +54,15 @@ object PlaybackStreams {
             val n=ContentRepository.qualityNumber(value)
             if(n>0)return n
         }
-        val width=meta.optInt("vwidth",row.optInt("vwidth",row.optInt("width")))
-        val height=meta.optInt("vheight",row.optInt("vheight",row.optInt("height")))
+        val width=meta.optInt("vwidth",meta.optInt("width",row.optInt("vwidth",row.optInt("width"))))
+        val height=meta.optInt("vheight",meta.optInt("height",row.optInt("vheight",row.optInt("height"))))
         if(width>0&&height>0)return minOf(width,height)
-        for(value in listOf(row.str("height"),row.str("vheight"),row.str("quality"),key)) {
+        for(value in listOf(row.str("height"),row.str("vheight"),row.str("quality"))) {
             val n=ContentRepository.qualityNumber(value)
-            if(n>0)return n
+            if(n in 100..9999)return n
         }
-        return 0
+        // Array positions and video_0 / video_1 are not resolution hints.
+        return resolutionKey.matchEntire(key)?.groupValues?.get(1)?.toIntOrNull() ?: 0
     }
     /** Resource identity stays internal; signed URLs and media keys must never enter diagnostics. */
     fun fingerprint(stream: StreamInfo): String {
@@ -72,24 +77,25 @@ object PlaybackStreams {
         val list=info.opt("video_list")
         when(list) {
             is JSONObject -> list.keys().asSequence().sorted().forEach { key -> objectOf(list.opt(key))?.let { entries+=key to it } }
-            is JSONArray -> for(i in 0 until list.length())objectOf(list.opt(i))?.let { entries+=i.toString() to it }
+            is JSONArray -> for(i in 0 until list.length())objectOf(list.opt(i))?.let { entries+="" to it }
             else -> if(addresses(info).isNotEmpty())entries+="" to info
         }
         val codecs=linkedSetOf<String>()
         val choices=mutableListOf<Choice>()
         var badAddresses=0
         var badKeys=0
+        var unsupportedCount=0
         for((key,row) in entries) {
             val meta=objectOf(row.opt("video_meta")) ?: JSONObject()
             val gear=row.str("gear_des_key").split('|').firstOrNull { it.startsWith("2:") }?.substringAfter(':').orEmpty()
             val codec=row.str("codec_type").ifEmpty { meta.str("codec_type") }.ifEmpty { gear }.lowercase()
             codecs+=codec.ifEmpty { "unknown" }.replace(Regex("[^a-z0-9._-]"),"").take(24)
-            if(codec in unsupported)continue
+            if(codec in unsupported){unsupportedCount++;continue}
             val raw=addresses(row)
             if(raw.isEmpty()){badAddresses++;continue}
             val seed=row.str("key_seed").ifEmpty { info.str("key_seed") }
-            val resolved=raw.firstNotNullOfOrNull { address(it,seed) }
-            if(resolved==null){badAddresses++;continue}
+            val resolved=raw.mapNotNull { address(it,seed) }.distinct()
+            if(resolved.isEmpty()){badAddresses++;continue}
             val encryption=objectOf(row.opt("encrypt_info")) ?: JSONObject()
             val spade=row.str("spade_a").ifEmpty { encryption.str("spade_a") }
             val method=row.str("encryption_method").ifEmpty { encryption.str("encryption_method") }
@@ -98,14 +104,32 @@ object PlaybackStreams {
             if(encrypted&&contentKey==null){badKeys++;continue}
             val q=quality(row,meta,key)
             val label=if(q>0)q.toString()+"P" else "自动"
-            choices+=Choice(StreamInfo(resolved,contentKey,label),q,codec in setOf("h264","avc","avc1"))
+            val avc=codec in setOf("h264","avc","avc1")
+            for(url in resolved){
+                choices+=Choice(StreamInfo(url,contentKey,label),q,avc)
+            }
         }
         val sorted=choices.sortedWith(compareByDescending<Choice> { it.quality }.thenByDescending { it.avc })
-        sorted.firstOrNull { it.quality<=maxQuality && fingerprint(it.stream) !in rejected }?.let { return it.stream }
+        var minimumAboveCeiling=Int.MAX_VALUE
+        var attempted=0
+        for(choice in sorted){
+            if(choice.quality>maxQuality){
+                minimumAboveCeiling=minOf(minimumAboveCeiling,choice.quality)
+            }else if(rejected.isNotEmpty() && fingerprint(choice.stream) in rejected){
+                attempted++
+            }else{
+                return choice.stream
+            }
+        }
         val details=mutableListOf("${entries.size}档","编码：${codecs.joinToString("/").ifEmpty { "无" }}")
         if(badAddresses>0)details+="无效地址$badAddresses"
         if(badKeys>0)details+="密钥异常$badKeys"
-        throw NoCompatibleStreamException("接口未返回兼容视频（${details.joinToString("；")}）")
+        if(minimumAboveCeiling<Int.MAX_VALUE)details+="另有 ${minimumAboveCeiling}P 起的候选，高于本次上限 ${maxQuality}P"
+        if(attempted>0)details+="本次已排除 ${attempted} 个失败地址"
+        throw NoCompatibleStreamException(
+            "接口未返回兼容视频（${details.joinToString("；")}）",
+            unsupportedCount>0 && unsupportedCount==entries.size
+        )
     }
     internal fun webModel(html: String,seriesID: String,videoID: String): JSONObject {
         val loader=ContentRepository.extractRouter(html).optJSONObject("loaderData")
@@ -114,9 +138,9 @@ object PlaybackStreams {
         val page=pages.firstOrNull {
             it.str("series_id").ifEmpty { it.optJSONObject("seriesDetail")?.str("series_id").orEmpty() }==seriesID&&it.str("vid").ifEmpty { it.str("video_id") }==videoID
         } ?: throw IOException("网页未返回所选分集，无法确认播放地址")
-        return objectOf(page.opt("video_player_info")) ?: publicWebModel(html,videoID) ?: if (page.optBoolean("protectedPlayback")) {
-            throw ProtectedWebPlaybackException()
-        } else throw IOException("网页未提供本集播放信息")
+        if (page.optBoolean("protectedPlayback")) throw ProtectedWebPlaybackException()
+        return objectOf(page.opt("video_player_info")) ?: publicWebModel(html,videoID)
+            ?: throw IOException("网页未提供本集播放信息")
     }
 
     /** Use the media URL explicitly published by the official page for this episode. */

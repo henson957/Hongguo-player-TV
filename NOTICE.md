@@ -1,6 +1,12 @@
-# 红果电视测试版：来源与范围
+# 吃个包子 · 来源与范围
+
+3.0.3 延续 3.0.2 的应用名称、包名和许可声明。桌面图标、横幅及界面标志使用小笼包插画。此版清理已停用的影视功能，调整兼容模式共用源码的构建方式，并启用完整模式代码和资源裁剪。
 
 本应用是为雷鸟雀4制作的独立 Android 电视测试工程，包名 dev.local.hongguotv，非红果官方产品。
+
+2026-12-14 的 3.0.1 合并了本项目旧系统客户端的原生界面、系统播放器、分段读取和 TLS 支持。兼容模式的来源和许可见 [compat/NOTICE.md](compat/NOTICE.md) 与安装包内的 `assets/compat-licenses.txt`。3.0.1 更新了两套界面的入口、分集校验、播放线路与目录恢复，并分别保留两套网络依赖。
+
+2026-12-14 的本地 3.0.0 版对照了 [HGTV 项目说明](https://github.com/pan8664716/HGTV)、[历史变更记录](https://github.com/pan8664716/HGTV/blob/main/docs/CHANGELOG.md) 和用户提供的 HGTV 1.4.1.9 安装包中的静态调用关系。基于本工程原有核心实现线路优先级、目录缓存、播放信息兼容和预取接管。交付物未引入该安装包的 DEX、资源、原生库或统计组件。下方保留原工程的来源和各历史版本的验证说明。
 
 - 电视界面参照 yangbin1322/hongguo-player Windows 版公开截图的配色、侧边栏和海报布局重新实现。APK 不包含该 Windows EXE、原版编译后的网页资源或其后台程序。
 - 内容与媒体核心来自 https://github.com/ps1001/HGTV 的 core 模块；精确文件 Git blob 哈希见 vendor/hgtv/source-manifest.json。其作者与上游派生说明保留于 vendor/hgtv/NOTICE.md，许可证保留于 vendor/hgtv/LICENSE。

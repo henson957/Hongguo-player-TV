@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">吃个包子</string>
+    <item type="mipmap" name="app_icon">@mipmap/bao_art</item>
+    <color name="bao_red">#C82009</color>
+</resources>

@@ -75,6 +75,12 @@ public class LoginAndPreloadCheck {
             // Join the executor task without consuming the stored result.
             executor.submit(()->{}).get();time.addAndGet(90001);
             check(preload.claim("expired",true)==null&&stale.closed.get()==1,"expired URL is discarded and its resources are closed");
+            CountDownLatch started=new CountDownLatch(1),stop=new CountDownLatch(1);Value backlog=new Value();
+            preload.start("slow",()->{started.countDown();while(true){try{stop.await();break;}catch(InterruptedException ignored){}}return backlog;},()->{aborts.incrementAndGet();stop.countDown();});
+            check(started.await(2,TimeUnit.SECONDS)&&preload.claim("slow",40L)==null&&!preload.contains("slow"),
+                "foreground takeover cancels a stalled preload after the join budget");
+            Value fresh=new Value();preload.start("fresh",()->fresh,aborts::incrementAndGet);
+            check(preload.claim("fresh",true)==fresh&&backlog.closed.get()==1,"late timed-out completion closes without displacing a new episode");fresh.close();
             CountDownLatch running=new CountDownLatch(1),unblock=new CountDownLatch(1);Value late=new Value();
             preload.start("skip",()->{running.countDown();while(true){try{unblock.await();break;}catch(InterruptedException ignored){}}return late;},()->{aborts.incrementAndGet();unblock.countDown();});
             running.await();preload.clear();executor.shutdown();executor.awaitTermination(2,TimeUnit.SECONDS);

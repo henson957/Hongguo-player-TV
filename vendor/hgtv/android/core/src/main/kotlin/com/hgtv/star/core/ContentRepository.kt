@@ -20,7 +20,8 @@ data class Series(val id: String, val title: String, val cover: String = "", val
 data class Detail @JvmOverloads constructor(
     val series: Series,
     val episodes: List<String>,
-    val contentType: Int = 0
+    val contentType: Int = 0,
+    val videoPlatform: Int = 3
 )
 const val CREATOR_VIDEO_CONTENT_TYPE = 1001
 
@@ -1059,7 +1060,10 @@ class ContentRepository(val http: OkHttpClient = OkHttpClient.Builder().connectT
         require(id.matches(Regex("[0-9]{1,30}")))
         val html=text("$site/detail?series_id=$id")
         val o=extractRouter(html).getJSONObject("loaderData").optJSONObject("detail_page")?.optJSONObject("seriesDetail") ?: throw IOException("剧集详情暂不可用")
+        val returnedId=o.str("series_id").ifEmpty { o.str("seriesId") }
+        if(returnedId.isNotEmpty() && returnedId!=id)throw IOException("网页返回的剧集与所选剧集不匹配")
         val raw=o.optJSONArray("vid_list") ?: throw IOException("分集暂不可用")
+        if(o.optInt("episode_cnt")>raw.length())throw IOException("网页仅提供部分分集")
         val episodes=(0 until raw.length()).map { raw.getString(it) }
         if(episodes.isEmpty() || episodes.any { !it.matches(Regex("[0-9]{1,30}")) } || episodes.distinct().size!=episodes.size) throw IOException("分集数据异常")
         // 简介页下方那一栏不在这里取：它是 App 详情页的「相关作品」cell
@@ -1073,9 +1077,10 @@ class ContentRepository(val http: OkHttpClient = OkHttpClient.Builder().connectT
         val data=response.optJSONObject("data") ?: throw IOException("App 分集详情缺失")
         val entry=if(batch) data.optJSONObject(id) else data
         val video=entry?.optJSONObject("video_data") ?: throw IOException("App 未返回所选剧集的详情")
-        val returnedId=video.str("series_id")
-        if(returnedId.isNotEmpty() && returnedId!=id)throw IOException("App 返回的剧集与所选收藏不匹配")
+        val returnedIds=listOf(video.str("series_id"),video.str("series_id_str")).filter { it.isNotEmpty() && it!="0" }
+        if(returnedIds.any { it!=id })throw IOException("App 返回的剧集与所选收藏不匹配")
         val rows=video.optJSONArray("video_list") ?: throw IOException("App 未返回分集")
+        if(video.optInt("episode_cnt")>rows.length())throw IOException("App 返回的分集目录不完整")
         val items=(0 until rows.length()).map { index ->
             val row=rows.optJSONObject(index) ?: throw IOException("App 分集数据异常")
             row.optInt("vid_index",-1) to row.str("vid")
@@ -1089,7 +1094,12 @@ class ContentRepository(val http: OkHttpClient = OkHttpClient.Builder().connectT
         val episodes=ordered.map { it.second }
         if(episodes.isEmpty() || episodes.any { !it.matches(Regex("[0-9]{1,30}")) } ||
             episodes.distinct().size!=episodes.size)throw IOException("App 分集数据异常")
-        return Detail(card(video).copy(id=id),episodes)
+        // A series' model type and video platform are supplied by the detail service.
+        // The creator-album branch is only enabled by creatorAlbum after validating every row.
+        val type=video.optInt("content_type",rows.optJSONObject(0)?.optInt("content_type") ?: 0)
+            .takeIf { it in 1..65535 && it!=CREATOR_VIDEO_CONTENT_TYPE } ?: 0
+        val platform=video.optInt("video_platform",3).takeIf { it in 1..65535 } ?: 3
+        return Detail(card(video).copy(id=id),episodes,type,platform)
     }
 
     /** Creator collections return one creator video per row, in viewing order. */
@@ -1109,7 +1119,12 @@ class ContentRepository(val http: OkHttpClient = OkHttpClient.Builder().connectT
             throw IOException("合集分集编号异常")
         val cover=cleanUrl(album.str("cover").ifEmpty { album.str("album_cover") })
         val description=album.str("intro").ifEmpty { album.str("album_intro") }
-        return Detail(Series(id,title,cover,description,"全 ${episodes.size} 集","创作者合集"),
+        val badge=when(album.optInt("series_status",-1)) {
+            0,3 -> "更新至 ${episodes.size} 集"
+            1 -> "全 ${episodes.size} 集"
+            else -> "共 ${episodes.size} 集"
+        }
+        return Detail(Series(id,title,cover,description,badge,"创作者合集"),
             episodes,CREATOR_VIDEO_CONTENT_TYPE)
     }
     /**

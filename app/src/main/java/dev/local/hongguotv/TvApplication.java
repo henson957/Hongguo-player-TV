@@ -6,12 +6,27 @@ import com.hgtv.star.core.*;
 import org.json.*;
 import java.util.*;
 
-public class TvApplication extends Application {
+public final class TvApplication {
+    // Also initialized on direct player restoration after Android has reclaimed the process.
+    private static TvApplication instance;
+    static synchronized TvApplication get(Application context){
+        if(instance==null)instance=new TvApplication(context);
+        return instance;
+    }
     public ContentRepository repository;
     public SharedPreferences preferences;
-    public final Map<String,Detail> details=Collections.synchronizedMap(new LinkedHashMap<String,Detail>(16,.75f,true) {
-        @Override protected boolean removeEldestEntry(Map.Entry<String,Detail> e){ return size()>12; }
-    });
+    TvMetadata metadata;
+    private static final class Recent {
+        final MetadataResult<Detail> result;
+        final long until;
+        Recent(MetadataResult<Detail> result){
+            this.result=result;
+            until=android.os.SystemClock.elapsedRealtime()+(result.getStale()?60_000L:300_000L);
+        }
+    }
+    private final Map<String,Recent> details=new LinkedHashMap<String,Recent>(16,.75f,true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<String,Recent> e){return size()>12;}
+    };
     private long lastRegistration;
     public volatile String lastProblem="";
     public volatile long accountRevision;
@@ -24,11 +39,11 @@ public class TvApplication extends Application {
     private final java.util.concurrent.ExecutorService libraryWriter=java.util.concurrent.Executors.newSingleThreadExecutor();
     public void libraryChanged(){for(Runnable listener:libraryListeners)listener.run();}
     private static JSONArray array(String value){try{return new JSONArray(value);}catch(Exception ignored){return new JSONArray();}}
-    @Override public void onCreate() {
-        super.onCreate();
-        preferences=getSharedPreferences("hongguo_tv",MODE_PRIVATE);
+    private TvApplication(Application context) {
+        preferences=context.getSharedPreferences("hongguo_tv",Application.MODE_PRIVATE);
         CrashDiagnostics.install(preferences);lastProblem=preferences.getString("last_problem","");
         repository=new ContentRepository();
+        metadata=new TvMetadata(new java.io.File(context.getCacheDir(),"tv-metadata-v1"),System::currentTimeMillis);
         try{String cookie=AccountStore.load(preferences);if(!cookie.isEmpty()){repository.setCredentials(credentials(cookie));accountSaved=true;}}catch(Exception ignored){preferences.edit().remove("account_sealed").apply();}
         try {
             JSONObject identity=new JSONObject(preferences.getString("device","{}"));
@@ -45,7 +60,7 @@ public class TvApplication extends Application {
             preferences.edit().remove("favorites").remove("history").remove("sync_outbox").apply();
         }catch(Exception error){throw new IllegalStateException("本机资料无法读取；原始数据仍保留",error);}
         playback=new BatchPlaybackResolver(repository,System::currentTimeMillis);sync=new CloudSync(this);
-        registerActivityLifecycleCallbacks(new ActivityLifecycleCallbacks(){
+        context.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks(){
             int visible;
             public void onActivityStarted(android.app.Activity activity){if(++visible==1)sync.setVisible(true);}
             public void onActivityStopped(android.app.Activity activity){if(--visible==0)sync.setVisible(false);}
@@ -69,17 +84,33 @@ public class TvApplication extends Application {
     public void recordProblem(String context,Throwable error){
         lastProblem=CrashDiagnostics.describe(context,error);preferences.edit().putString("last_problem",lastProblem).apply();
     }
-    public Detail detail(String id) {
+    private Recent recent(String id){
+        Recent cached=details.get(id);
+        if(cached!=null&&cached.until<=android.os.SystemClock.elapsedRealtime()){details.remove(id);return null;}
+        return cached;
+    }
+    synchronized Detail knownDetail(String id){
+        Recent cached=recent(id);
+        return cached==null?null:cached.result.getValue();
+    }
+    public Detail detail(String id){return detailResult(id).getValue();}
+    MetadataResult<Detail> detailResult(String id) {
         final long revision;
+        final String owner;
         synchronized(this){
-            Detail cached=details.get(id);
-            if(cached!=null)return cached;
+            Recent cached=recent(id);
+            if(cached!=null)return cached.result;
             revision=accountRevision;
+            owner=CloudSync.owner(repository.getCredentials());
         }
-        Detail loaded=playback.detail(id);
+        MetadataResult<Detail> loaded=metadata.detail(owner,id,()->{
+            Detail fetched=playback.detail(id);
+            if(revision!=accountRevision)throw new IllegalStateException("红果账号已切换，请重新打开");
+            return fetched;
+        });
         synchronized(this){
             if(revision!=accountRevision)throw new IllegalStateException("红果账号已切换，请重新打开");
-            details.put(id,loaded);
+            details.put(id,new Recent(loaded));
             return loaded;
         }
     }
@@ -115,6 +146,10 @@ public class TvApplication extends Application {
     public boolean favorite(JSONObject series)throws Exception{
         boolean value=library.favorite(series);if(sync!=null)sync.kick(500);libraryChanged();return value;
     }
-    public void clearHistory()throws Exception{library.clearHistory();if(sync!=null)sync.kick(500);libraryChanged();}
+    public void clearHistory()throws Exception{
+        library.clearHistory();
+        if(sync!=null)sync.kick(500);
+        libraryChanged();
+    }
 }
 

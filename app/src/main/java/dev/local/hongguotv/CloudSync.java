@@ -30,7 +30,6 @@ final class CloudSync {
     }
     synchronized void retry(){failures=0;again=true;message="正在合并本机与云端资料";kick(0);}
     JSONObject status()throws Exception{return app.library.status().put("enabled",enabled()).put("running",running).put("message",message);}
-    void syncLocal()throws Exception{if(app.repository.getCredentials()==null)throw new Exception("请先登录红果账号");if(!enabled())throw new Exception("请先开启自动合并");retry();}
     private boolean valid(LibraryState.Ticket ticket,AccountCredentials credentials){
         return enabled()&&visible&&app.library.valid(ticket)&&owner(credentials).equals(owner(app.repository.getCredentials()));
     }

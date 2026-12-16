@@ -3,7 +3,7 @@ package dev.local.hongguotv;
 import org.json.*;
 import java.util.*;
 
-/** Durable last-write-wins records. Acknowledging an older write never discards a newer checkpoint. */
+/** Writes the legacy sync_outbox format for offline upgrade tests. */
 public final class SyncOutbox {
     private final LinkedHashMap<String,JSONObject> rows=new LinkedHashMap<>();
     private long serial;

@@ -43,8 +43,8 @@ public class FeaturesOfflineCheck {
         direct.getHttp().dispatcher().executorService().shutdownNow();
         AtomicInteger forbidden=new AtomicInteger();ContentRepository missing=repo(chain->{forbidden.incrementAndGet();if(chain.request().url().encodedPath().contains("device_register"))return new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(503).message("offline").body(ResponseBody.create(null,"")).build();return reply(chain.request(),"{\"code\":0,\"data\":{\"999999\":{\"video_model\":{\"video_list\":{}}}}}");});
         fails(()->new BatchPlaybackResolver(missing,now::get).resolve("900000","100001",Arrays.asList("100002"),720,true),"unmatched batch result cannot play an unrelated episode");
-        // Two speculative rounds allow four App routes and two web routes each, plus one device refresh.
-        check(forbidden.get()<=13,"bad batch response has a bounded request count including public fallbacks");missing.getHttp().dispatcher().executorService().shutdownNow();
+        // Two speculative rounds allow four App routes each, plus one device refresh.
+        check(forbidden.get()<=9,"bad batch response has a bounded request count");missing.getHttp().dispatcher().executorService().shutdownNow();
         AtomicInteger limits=new AtomicInteger();ContentRepository limited=repo(chain->{limits.incrementAndGet();return new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(429).message("offline limit").body(ResponseBody.create(null,"")).build();});
         fails(()->new BatchPlaybackResolver(limited,now::get).resolve("900000","100001",Collections.emptyList(),720,true),"server rate limit is surfaced");check(limits.get()==1,"rate limit cannot trigger identity rotation or alternate endpoint loops");limited.getHttp().dispatcher().executorService().shutdownNow();
         AtomicInteger calls=new AtomicInteger();ContentRepository cancelled=repo(chain->{calls.incrementAndGet();throw new AssertionError("No request after cancellation");});RequestScope scope=new RequestScope();scope.cancel();
@@ -61,6 +61,33 @@ public class FeaturesOfflineCheck {
         JSONObject copy=restored.first(a);copy.put("position",99999);check(restored.first(a).getLong("position")==2000,"outbox snapshots do not mutate persisted state");
         restored.acknowledge(restored.first(a));check(restored.count(a)==1,"successful current write is acknowledged once");restored.clear();check(restored.count(a)==0,"logout can discard old pending writes");
         check(!queue.serialize().contains("cookie")&&!queue.serialize().contains("sessionid"),"outbox never stores login credentials");
+        // Feed the legacy format to the actual upgrade path used by TvApplication.
+        AtomicReference<String> saved=new AtomicReference<>();
+        JSONObject series=o("id","100","title","离线样例","episodes",new JSONArray().put("101").put("102"));
+        LibraryState library=new LibraryState("",new JSONArray().put(series),new JSONArray(),saved::set);
+        queue.put(a,"favorite","100",o("value",true));
+        queue.put(a,"progress","100",o("index",1,"position",2000,"episode","102","duration",50000));
+        queue.put(b,"progress","200",o("position",9000));
+        library.openSession(a);
+        library.importOldQueue(queue.serialize());
+        check(library.pending(library.ticket()).isEmpty(),"writes wait for account confirmation");
+        LibraryState.Ticket ticket=library.bind(library.ticket(),"c".repeat(64));
+        check(library.favorites().length()==1 && library.favorites().getJSONObject(0).getString("id").equals("100"),
+              "upgrading merges guest and pending favorites without duplicates");
+        check(library.history().length()==1 && library.history().getJSONObject(0).getLong("position")==2000,
+              "only the matching account resumes the migrated episode");
+        JSONObject oldWrite=library.pending(ticket).stream().filter(op->op.optString("type").equals("progress")).findFirst().orElseThrow();
+        library.progress(series,1,3500,50000,System.currentTimeMillis());
+        check(!library.beginWrite(ticket,oldWrite),"an obsolete progress write is rejected by the current library");
+        library=new LibraryState(saved.get(),new JSONArray(),new JSONArray(),saved::set);
+        library.openSession(a);
+        library.importOldQueue(queue.serialize());
+        check(library.history().getJSONObject(0).getLong("position")==3500 && library.pendingCount()==2,
+              "a second launch never reimports the old queue over a newer checkpoint");
+        ticket=library.ticket();
+        library.openSession(b);
+        check(!library.valid(ticket) && library.favorites().length()==0 && library.history().length()==0,
+              "account changes hide previous data and invalidate old sync work");
     }
     static void timeline()throws Exception{
         List<DanmakuTimeline.Item> rows=Arrays.asList(new DanmakuTimeline.Item("a","one",0,100),new DanmakuTimeline.Item("b","two",500,100),new DanmakuTimeline.Item("c","three",2000,100));

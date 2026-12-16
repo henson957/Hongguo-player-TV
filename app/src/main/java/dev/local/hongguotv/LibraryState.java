@@ -59,7 +59,6 @@ public final class LibraryState {
         else {String known=map(root,"sessions").optString(session);active=known.isEmpty()?"pending:"+session:known;if(active.startsWith("pending:")&&!map(root,"pending").has(session))put(map(root,"pending"),session,bucket());}
         try{commit(before);}catch(Exception error){session=previousSession;active=previousActive;epoch=previousEpoch;throw error;}
     }
-    public synchronized void invalidateWork(){epoch++;}
     public synchronized Ticket bind(Ticket expected,String accountKey)throws Exception{
         if(!valid(expected))return null;if(!accountKey.matches("[0-9a-f]{64}"))throw new IllegalArgumentException("账号身份无效");
         JSONObject before=copy(root);String previous=active;boolean previousClaim=claimGuest;
@@ -208,5 +207,4 @@ public final class LibraryState {
     }
     public synchronized int pendingCount(){JSONObject b=current();return map(b,"dirtyFavorites").length()+map(b,"dirtyHistory").length();}
     public synchronized JSONObject status(){JSONObject b=current(),value=new JSONObject();put(value,"pending",pendingCount());put(value,"lastPullAt",b.optLong("lastPullAt"));put(value,"conflicts",b.optLong("conflicts"));put(value,"partial",b.optBoolean("partial"));put(value,"accountReady",!session.isEmpty()&&!active.startsWith("pending:"));return value;}
-    public synchronized void requestMergeAgain()throws Exception{JSONObject before=copy(root);claimGuest=true;commit(before);}
 }

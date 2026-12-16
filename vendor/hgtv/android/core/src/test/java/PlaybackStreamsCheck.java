@@ -28,8 +28,8 @@ public class PlaybackStreamsCheck {
         JSONObject page=object("series_id",series,"vid",episode,"video_player_info",player);
         return "<script>window._ROUTER_DATA="+object("loaderData",object("player_(series)_(vid)/page",page))+";</script>";
     }
-    private static String publicPage(String address)throws Exception{
-        JSONObject page=object("series_id","100","vid","200","protectedPlayback",true);
+    private static String publicPage(String address,boolean protectedPlayback)throws Exception{
+        JSONObject page=object("series_id","100","vid","200","protectedPlayback",protectedPlayback);
         String scripts="<script>window._ROUTER_DATA="+object("loaderData",object("player_(series)_(vid)/page",page))+";</script>";
         return scripts+"<script type=\"application/ld+json\">"+object("@type","VideoObject","contentUrl",address)+"</script>";
     }
@@ -112,9 +112,135 @@ public class PlaybackStreamsCheck {
         }
     }
 
+    private static void checkEmptyBatchFallback() throws Exception {
+        String batch = "/novel/player/multi_video_model/v1/";
+        String single = "/novel/player/video_model/v1/";
+        String address = "https://media.example/play.mp4";
+        String reply = object("code", 0, "data", object("video_model",
+            list(variant("h264", 1080, address)))).toString();
+        List<String> routes = new ArrayList<>();
+        var now = new java.util.concurrent.atomic.AtomicLong(1800000000000L);
+        var batchAvailable = new java.util.concurrent.atomic.AtomicBoolean();
+        var singleAvailable = new java.util.concurrent.atomic.AtomicBoolean(true);
+        OkHttpClient client = new OkHttpClient.Builder().addInterceptor(chain -> {
+            Request request = chain.request();
+            String path = request.url().encodedPath();
+            routes.add(path);
+            if (!path.equals(batch) && !path.equals(single)) throw new AssertionError("Unexpected route " + path);
+            String body = (path.equals(batch) ? batchAvailable.get() : singleAvailable.get()) ? reply : "";
+            return new Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                .code(200).message("fixture").body(ResponseBody.create(body, null)).build();
+        }).build();
+        ContentRepository repo = new ContentRepository(client, now::get);
+        repo.setDeviceIdentity(Map.of("device_id", "123456789012345678", "iid", "223456789012345678"));
+        var resolver = new BatchPlaybackResolver(repo, now::get);
+        try {
+            check(resolver.resolve("100","200",List.of(),1080,false).getUrl().equals(address)
+                && routes.equals(List.of(batch,single)), "empty batch falls back to the single episode");
+            routes.clear();
+            check(resolver.resolve("101","201",List.of(),1080,true).getUrl().equals(address)
+                && routes.equals(List.of(single)), "prefetch starts with the working single route");
+            now.addAndGet(30_000);
+            routes.clear();
+            check(resolver.resolve("102","202",List.of(),1080,false).getUrl().equals(address)
+                && routes.equals(List.of(batch,single)), "batch is retried after the preference expires");
+            batchAvailable.set(true);
+            singleAvailable.set(false);
+            routes.clear();
+            check(resolver.resolve("103","203",List.of(),1080,false).getUrl().equals(address)
+                && routes.equals(List.of(single,batch)), "recovered batch can replace a failing single request");
+            routes.clear();
+            check(resolver.resolve("104","204",List.of(),1080,false).getUrl().equals(address)
+                && routes.equals(List.of(batch)), "successful batch restores batch-first order");
+        } finally {
+            client.connectionPool().evictAll();
+            client.dispatcher().executorService().shutdownNow();
+        }
+    }
+
+    private static void checkSignedInCodecFallback() throws Exception {
+        String accountCookie = "sessionid=offline-account";
+        String guestCookie = "install_id=offline-device";
+        var credentials = new AccountCredentials(accountCookie, "", "", "", "", 0, Map.of());
+        String batch = "/novel/player/multi_video_model/v1/";
+        String single = "/novel/player/video_model/v1/";
+        JSONObject unsupported = list(variant("bytevc2", 1080, "https://media.example/1080-bvc.mp4"),
+            variant("bytevc2", 720, "https://media.example/720-bvc.mp4"),
+            variant("bytevc2", 576, "https://media.example/576-bvc.mp4"),
+            variant("bytevc2", 480, "https://media.example/480-bvc.mp4"),
+            variant("bytevc2", 360, "https://media.example/360-bvc.mp4"));
+        List<String> guestEpisodes = new ArrayList<>();
+        OkHttpClient client = new OkHttpClient.Builder().addInterceptor(chain -> {
+            Request request = chain.request();
+            String path = request.url().encodedPath();
+            String cookie = request.header("Cookie");
+            if (path.equals("/player/100/403")) {
+                return new Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                    .code(404).message("offline fixture").body(ResponseBody.create("", null)).build();
+            }
+            String id;
+            JSONObject body = new JSONObject();
+            if (request.body() == null) id = request.url().queryParameter("video_id");
+            else {
+                okio.Buffer payload = new okio.Buffer();
+                request.body().writeTo(payload);
+                body = new JSONObject(payload.readUtf8());
+                id = path.equals(batch) ? body.getJSONObject("mixed_video_id_map").getJSONArray("1004").getString(0)
+                    : body.getString("video_id");
+            }
+            int status = 200;
+            JSONObject playback;
+            try {
+                if (accountCookie.equals(cookie)) {
+                    if (id.equals("403") && body.optJSONObject("biz_param") != null &&
+                        body.getJSONObject("biz_param").optInt("video_platform") == 3) status = 403;
+                    playback = id.equals("200") || id.equals("203")
+                        ? list(variant("h264", 720, "https://media.example/signed-" + id + ".mp4")) : unsupported;
+                } else {
+                    if (!guestCookie.equals(cookie) || !path.equals(single) ||
+                        body.getJSONObject("biz_param").getInt("video_platform") != 3 ||
+                        !Set.of("201", "202").contains(id)) throw new AssertionError("Unexpected guest request");
+                    guestEpisodes.add(id);
+                    playback = list(variant("h265", 1080, "https://media.example/guest-" + id + "-1080.mp4"),
+                        variant("h264", 720, "https://media.example/guest-" + id + "-720.mp4"),
+                        variant("h264", 480, "https://media.example/guest-" + id + "-480.mp4"));
+                }
+                String response = object("code", 0, "data", object("video_model_data", object(id, playback))).toString();
+                return new Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                    .code(status).message("offline fixture").body(ResponseBody.create(response, null)).build();
+            } catch (Exception error) {
+                throw new AssertionError(error);
+            }
+        }).build();
+        ContentRepository repo = new ContentRepository(client, System::currentTimeMillis);
+        repo.setDeviceIdentity(Map.of("device_id", "123456789012345678", "iid", "223456789012345678"));
+        repo.restoreRegistrationCookies(Map.of("install_id", "offline-device"));
+        repo.setCredentials(credentials);
+        var resolver = new BatchPlaybackResolver(repo, System::currentTimeMillis);
+        try {
+            check(resolver.resolve("100", "200", List.of(), 1080, false).getUrl().endsWith("signed-200.mp4")
+                && guestEpisodes.isEmpty(), "a playable signed-in episode stays on the signed-in route");
+            check(resolver.resolve("100", "201", List.of(), 1080, false).getUrl().endsWith("guest-201-1080.mp4"),
+                "five unsupported signed-in variants fall back to a compatible model of the same episode");
+            var rejected = PlaybackStreams.INSTANCE.fingerprint(new StreamInfo("https://media.example/guest-202-720.mp4", null, "720P"));
+            check(resolver.resolve("100", "202", List.of(), 720, true, Set.of(rejected)).getUrl().endsWith("guest-202-480.mp4"),
+                "guest prefetch respects the original quality ceiling and rejected media");
+            check(resolver.resolve("100", "203", List.of(), 1080, false).getUrl().endsWith("signed-203.mp4")
+                && repo.getCredentials() == credentials && guestEpisodes.equals(List.of("201", "202")),
+                "the guest fallback leaves later playback and account credentials signed in");
+            fails(() -> resolver.resolve("100", "403", List.of(), 1080, false), "HTTP 403",
+                "an explicit access denial does not trigger guest playback");
+        } finally {
+            client.connectionPool().evictAll();
+            client.dispatcher().executorService().shutdownNow();
+        }
+    }
+
     public static void main(String[] args)throws Exception{
         checkPlaybackSignature();
         checkSecondEpisodeBatch();
+        checkEmptyBatchFallback();
+        checkSignedInCodecFallback();
         PlaybackStreams p=PlaybackStreams.INSTANCE;
         JSONObject ordinary=list(variant("h264",1080,"https://media.example/1080.mp4"),variant("h264",480,"https://media.example/480.mp4"));
         check(p.select(ordinary,720).getUrl().endsWith("/480.mp4"),"quality limit chooses available lower variant");
@@ -138,12 +264,34 @@ public class PlaybackStreamsCheck {
         check(p.web(html("100","200",player),"100","200",720).getUrl().endsWith("/web.mp4"),"matching public web episode is parsed");
         fails(()->p.web(html("100","201",player),"100","200",720),"未返回所选分集","web preview from another episode is rejected");
         String publicUrl="https://hongguoduanju.com/video/public/200/360p.mp4";
-        StreamInfo publicStream=p.web(publicPage(publicUrl),"100","200",720);
+        StreamInfo publicStream=p.web(publicPage(publicUrl,false),"100","200",720);
         check(publicStream.getUrl().equals(publicUrl)&&publicStream.getQuality().equals("360P")&&publicStream.getKey()==null,
             "the official published MP4 can be selected at its declared quality");
-        fails(()->p.web(publicPage(publicUrl.replace("/200/","/201/")),"100","200"),"未获取到本集","a public URL must match the selected episode");
-        fails(()->p.web(publicPage(publicUrl.replace("hongguoduanju.com","example.invalid")),"100","200"),"未获取到本集","unrelated hosts are not accepted as official public media");
-        fails(()->p.web(publicPage(""),"100","200"),"未获取到本集","an unpublished URL is never generated");
+        fails(()->p.web(publicPage(publicUrl.replace("/200/","/201/"),false),"100","200"),"网页未提供本集","a public URL must match the selected episode");
+        fails(()->p.web(publicPage(publicUrl.replace("hongguoduanju.com","example.invalid"),false),"100","200"),"网页未提供本集","unrelated hosts are not accepted as official public media");
+        fails(()->p.web(publicPage("",false),"100","200"),"网页未提供本集","an unpublished URL is never generated");
+        String protectedPage=publicPage(publicUrl,true);
+        fails(()->p.web(protectedPage,"100","200"),"正片请在红果 App 观看","a protected episode's public preview is not treated as an episode");
+        OkHttpClient blankPlayback=new OkHttpClient.Builder().addInterceptor(chain->{
+            Request request=chain.request();
+            if(request.url().encodedPath().startsWith("/player/")){
+                throw new AssertionError("TV playback requested a webpage: "+request.url().encodedPath());
+            }
+            return new Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                .code(200).message("offline fixture").body(ResponseBody.create("",null)).build();
+        }).build();
+        try{
+            ContentRepository repository=new ContentRepository(blankPlayback,System::currentTimeMillis);
+            repository.setDeviceIdentity(Map.of("device_id","123456789012345678","iid","223456789012345678"));
+            BatchPlaybackResolver resolver=new BatchPlaybackResolver(repository,System::currentTimeMillis);
+            fails(()->resolver.resolve("100","200",List.of(),720,false),"空内容",
+                "a selected episode returns the App error without requesting a webpage");
+            fails(()->resolver.resolve("100","201",List.of(),720,true),"空内容",
+                "prefetch returns the App error without requesting a webpage");
+        }finally{
+            blankPlayback.connectionPool().evictAll();
+            blankPlayback.dispatcher().executorService().shutdown();
+        }
         try(Fixture f=new Fixture(ordinary,null,null,null)){
             check(f.repo.stream("100","200",720).getUrl().endsWith("/480.mp4")&&f.requests.size()==2,"working App route avoids additional web requests");
         }

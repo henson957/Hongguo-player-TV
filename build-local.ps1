@@ -9,6 +9,6 @@ if(-not(Test-Path -LiteralPath $keyPath)){
  if($LASTEXITCODE -ne 0){throw 'Key generation failed'}
 }
 Set-Content -LiteralPath (Join-Path $projectRoot 'local.properties') -Encoding ascii -Value ('sdk.dir='+$env:ANDROID_HOME.Replace('\','/'))
-& (Join-Path $projectRoot 'gradlew.bat') -p $projectRoot --no-daemon :app:assembleDebug
+& (Join-Path $projectRoot 'gradlew.bat') -p $projectRoot --no-daemon :app:assembleRelease
 if($LASTEXITCODE -ne 0){throw 'Build failed'}
 

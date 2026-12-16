@@ -9,6 +9,8 @@ import java.util.concurrent.*;
 /** Progressive TV search: prefix completion and sibling seasons do not wait for scrolling. */
 final class TvSearch implements AutoCloseable {
     private static final int LIMIT=240;
+    private static final String TV_COLLECTION="7703727505298967576";
+    private static final String APP_COLLECTION="7701707821846383641";
     private final TvApplication app;
     private final PinyinTitles pinyin;
     private final ExecutorService workers=Executors.newFixedThreadPool(3);
@@ -16,6 +18,7 @@ final class TvSearch implements AutoCloseable {
         @Override protected boolean removeEldestEntry(Map.Entry<String,Series> row){return size()>1200;}
     };
     private volatile Session current;
+    private long indexedRevision=-1;
     private volatile boolean closed;
     private interface Work {void run()throws Exception;}
     private static final class Cursor {int next=1;boolean more=true;}
@@ -49,15 +52,37 @@ final class TvSearch implements AutoCloseable {
         }
     }
     TvSearch(TvApplication app,PinyinTitles pinyin){this.app=app;this.pinyin=pinyin;}
-    void remember(Collection<Series> rows){synchronized(index){for(Series row:rows)if(row.getId().matches("[0-9]{1,30}")&&!row.getTitle().trim().isEmpty())index.put(row.getId(),merge(index.get(row.getId()),row));}}
+    private void checkIndexOwner(){
+        long revision=app.accountRevision;
+        if(indexedRevision!=revision){index.clear();indexedRevision=revision;}
+    }
+    void remember(Collection<Series> rows){
+        synchronized(index){
+            checkIndexOwner();
+            for(Series row:rows)if(row.getId().matches("[0-9]{1,30}")&&!row.getTitle().trim().isEmpty())
+                index.put(row.getId(),merge(index.get(row.getId()),row));
+        }
+    }
+    Series knownSeries(String id){synchronized(index){checkIndexOwner();return index.get(id);}}
     private void remember(JSONArray values){ArrayList<Series> rows=new ArrayList<>();for(int i=0;i<values.length();i++){JSONObject row=values.optJSONObject(i);if(row!=null)rows.add(Series.Companion.fromJson(row));}remember(rows);}
     synchronized JSONObject start(String query)throws Exception{
         if(closed)throw new Exception("搜索界面已关闭");
-        cancel("");remember(app.favorites());remember(app.history());
+        cancel("");
+        remember(app.metadata.publicTitles());
+        remember(app.favorites());remember(app.history());
         ContentRepository repository;long revision;
         synchronized(app){repository=new ContentRepository(app.repository.getHttp().newBuilder().connectTimeout(2,TimeUnit.SECONDS).readTimeout(3,TimeUnit.SECONDS).callTimeout(4,TimeUnit.SECONDS).build(),System::currentTimeMillis);repository.inheritDevice(app.repository);repository.setCredentials(app.repository.getCredentials());revision=app.accountRevision;}
         Session session=new Session(query,repository,revision,pinyin);current=session;
-        synchronized(index){ArrayList<Series> known=new ArrayList<>();for(Series row:index.values())if(session.matches(row.getTitle()))known.add(row);known.sort(Comparator.comparingInt(row->session.score(row.getTitle())));for(Series row:known){if(session.rows.size()>=LIMIT)break;session.rows.put(row.getId(),row);}}
+        synchronized(index){
+            checkIndexOwner();
+            ArrayList<Series> known=new ArrayList<>();
+            for(Series row:index.values())if(session.matches(row.getTitle()))known.add(row);
+            known.sort(Comparator.comparingInt(row->session.score(row.getTitle())));
+            for(Series result:known)for(Series row:collectionResults(result)){
+                if(session.rows.size()>=LIMIT)break;
+                session.rows.put(row.getId(),merge(session.rows.get(row.getId()),row));
+            }
+        }
         website(session,session.onlineQuery());
         queue(session,7,()->suggestions(session));
         if(session.roman()){
@@ -106,10 +131,21 @@ final class TvSearch implements AutoCloseable {
         if(previous==null)return incoming;
         return new Series(incoming.getId(),preferredTitle(previous.getTitle(),incoming.getTitle()),choose(incoming.getCover(),previous.getCover()),choose(incoming.getDescription(),previous.getDescription()),choose(incoming.getBadge(),previous.getBadge()),choose(incoming.getTags(),previous.getTags()));
     }
+    private static String collectionLabel(String id){
+        if(id.equals(TV_COLLECTION))return "原电视合集";
+        if(id.equals(APP_COLLECTION))return "手机 App 合集";
+        return "";
+    }
+    private static List<Series> collectionResults(Series row){
+        // Both official entries have independent episode IDs. Search may return just one of them.
+        if(collectionLabel(row.getId()).isEmpty())return Collections.singletonList(row);
+        String otherId=row.getId().equals(APP_COLLECTION)?TV_COLLECTION:APP_COLLECTION;
+        return Arrays.asList(row,new Series(otherId,row.getTitle(),row.getCover(),"","",row.getTags()));
+    }
     private void add(Session session,Collection<Series> rows,boolean matchingOnly){
-        if(!live(session))return;remember(rows);
+        synchronized(index){if(!live(session))return;remember(rows);}
         synchronized(session){
-            for(Series row:rows){
+            for(Series result:rows)for(Series row:collectionResults(result)){
                 if(!row.getId().matches("[0-9]{1,30}")||row.getTitle().trim().isEmpty()||((matchingOnly||session.roman())&&!session.matches(row.getTitle())))continue;
                 if(!session.rows.containsKey(row.getId())&&session.rows.size()>=LIMIT){
                     Series worst=null;int score=session.score(row.getTitle());
@@ -206,12 +242,15 @@ final class TvSearch implements AutoCloseable {
             Map<String,List<Series>> grouped=new LinkedHashMap<>();
             for(Series row:ordered)grouped.computeIfAbsent(SearchTitles.INSTANCE.family(row.getTitle()),key->new ArrayList<>()).add(row);
             for(Series row:ordered){JSONObject value=row.toJson();List<Series> siblings=grouped.get(SearchTitles.INSTANCE.family(row.getTitle()));
+                String label=collectionLabel(row.getId());if(!label.isEmpty())value.put("badge",label);
                 if(siblings.size()>1||SeriesSeasons.INSTANCE.parse(row.getTitle()).getMatched())value.put("seasonLabel",SeriesSeasons.INSTANCE.badge(row.getTitle()));items.put(value);}
             for(List<Series> rows:grouped.values()){
                 if(families.length()>=3)break;if(rows.size()<2||!session.matches(rows.get(0).getTitle()))continue;
                 rows.sort(Comparator.comparingInt(row->SeriesSeasons.INSTANCE.season(row.getTitle())));
                 JSONArray seasons=new JSONArray();Map<Integer,Integer> duplicates=new HashMap<>();for(Series row:rows){int season=SeriesSeasons.INSTANCE.season(row.getTitle());duplicates.put(season,duplicates.getOrDefault(season,0)+1);}
-                for(Series row:rows){int season=SeriesSeasons.INSTANCE.season(row.getTitle());seasons.put(new JSONObject().put("id",row.getId()).put("title",row.getTitle()).put("label",duplicates.get(season)>1?row.getTitle():SeriesSeasons.INSTANCE.badge(row.getTitle())));}
+                for(Series row:rows){int season=SeriesSeasons.INSTANCE.season(row.getTitle());String label=collectionLabel(row.getId());
+                    if(label.isEmpty())label=duplicates.get(season)>1?row.getTitle():SeriesSeasons.INSTANCE.badge(row.getTitle());
+                    seasons.put(new JSONObject().put("id",row.getId()).put("title",row.getTitle()).put("label",label));}
                 families.put(new JSONObject().put("title",SeriesSeasons.INSTANCE.base(rows.get(0).getTitle())).put("items",seasons));
             }
             boolean more=false;for(Cursor cursor:session.catalog.values())more=more||cursor.more;

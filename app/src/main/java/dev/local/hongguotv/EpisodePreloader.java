@@ -34,9 +34,21 @@ public final class EpisodePreloader<T extends Closeable> {
     }
     public synchronized Exception failure(String key){return current!=null&&current.key.equals(key)&&current.done?current.failure:null;}
     public T claim(String key,boolean wait) {
+        return claim(key,wait?800L:0L);
+    }
+    // Give a nearly complete preload a chance. A stalled preload must not hold the player hostage.
+    public T claim(String key,long waitMillis) {
         Entry entry;
-        synchronized(this){entry=current;if(entry==null||!entry.key.equals(key)||(!wait&&!entry.done))return null;}
-        if(wait)try{entry.task.get();}catch(InterruptedException interrupted){Thread.currentThread().interrupt();synchronized(this){if(current==entry)clear();}return null;}catch(Exception ignored){}
+        synchronized(this){entry=current;if(entry==null||!entry.key.equals(key)||(waitMillis<=0&&!entry.done))return null;}
+        if(waitMillis>0)try{
+            entry.task.get(waitMillis,TimeUnit.MILLISECONDS);
+        }catch(InterruptedException interrupted){
+            Thread.currentThread().interrupt();
+            synchronized(this){if(current==entry)clear();}
+            return null;
+        }catch(TimeoutException | CancellationException | ExecutionException ignored){
+            synchronized(this){if(current==entry&&!entry.done)clear();}
+        }
         synchronized(this){
             if(current!=entry)return null;
             current=null;
